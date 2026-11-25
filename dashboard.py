@@ -9,6 +9,7 @@ Usage:
     # Then open http://localhost:5050
 """
 
+import csv
 import json
 import hmac
 import os
@@ -1152,6 +1153,36 @@ TEMPLATE = """
   {% endif %}
 
   {% else %}
+  <section class="proj-container" aria-labelledby="ml-accuracy-heading">
+    <h2 id="ml-accuracy-heading">Weekly Moneyline Accuracy</h2>
+    <p class="proj-subtitle">All saved model winner picks, including games without a wager. Accuracy is correct picks divided by decided picks. Ties are excluded.</p>
+    {% if ml_accuracy %}
+    <div style="overflow-x:auto;">
+      <table>
+        <thead><tr>
+          <th scope="col">Week</th><th scope="col" class="num">Picks / Finals</th>
+          <th scope="col" class="num">Correct</th><th scope="col" class="num">Incorrect</th>
+          <th scope="col" class="num">Ties</th><th scope="col" class="num">Accuracy</th>
+        </tr></thead>
+        <tbody>
+          {% for row in ml_accuracy %}
+          <tr>
+            <td>{{ row.week }}</td>
+            <td class="num">{{ row.picks }} / {{ row.finals }}</td>
+            <td class="num">{{ row.win if row.picks else '—' }}</td>
+            <td class="num">{{ row.loss if row.picks else '—' }}</td>
+            <td class="num">{{ row.push if row.picks else '—' }}</td>
+            <td class="num">{{ "%.1f%%"|format(row.accuracy) if row.accuracy is not none else ('No saved picks' if not row.picks else '—') }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="proj-subtitle">No final scores available for this season.</p>
+    {% endif %}
+  </section>
+
   <div style="display:flex; justify-content:space-between; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:16px;">
     <h2 style="margin:0; border:none; padding:0;">P&amp;L Dashboard</h2>
     <form method="GET" class="toolbar" style="margin:0;">
@@ -2068,6 +2099,70 @@ def _game_results_from_week(week_data: dict) -> dict:
     return results
 
 
+def _build_moneyline_accuracy(tracker: SeasonTracker) -> list:
+    """Compare saved model picks with final scores by week and matchup."""
+    master = load_master_data(BASE_DIR / "master_data.csv")
+    teams = build_abbr_to_name(load_team_glossary(BASE_DIR / "glossary_teams.csv"))
+    finals_by_week = {}
+    season_games = master[master["season"].eq(tracker.season) & master["week"].between(1, 18)]
+    for game in season_games.itertuples(index=False):
+        if game.offense != teams.get(game.away):
+            continue
+        if pd.isna(game.offense_points) or pd.isna(game.defense_points):
+            continue
+        finals_by_week.setdefault(game.week, {})[game.away, game.home] = {
+            "away_score": game.offense_points,
+            "home_score": game.defense_points,
+        }
+
+    picks_by_week = {}
+    with (BASE_DIR / "moneyline_picks.csv").open(newline="") as archive:
+        for pick in csv.DictReader(archive):
+            if int(pick["year"]) == tracker.season:
+                picks_by_week.setdefault(int(pick["week"]), {})[
+                    pick["away_team"], pick["home_team"]
+                ] = pick["predicted_winner"]
+
+    rows = []
+    for week in range(1, 19):
+        finals = finals_by_week.get(week, {})
+        picks = picks_by_week.get(week, {})
+        local_predictions = OUTPUT_DIR / f"{tracker.season}_week{week}_predictions.csv"
+        if local_predictions.is_file():
+            with local_predictions.open(newline="") as predictions:
+                for pick in csv.DictReader(predictions):
+                    picks.setdefault((pick["away_team"], pick["home_team"]), pick["predicted_winner"])
+
+        week_data = tracker.get_week(week) or {}
+        saved_results = _game_results_from_week(week_data)
+        for prediction in week_data.get("predictions", []):
+            matchup = prediction["away_team"], prediction["home_team"]
+            winner = prediction.get("predicted_winner")
+            if winner in matchup:
+                picks.setdefault(matchup, winner)
+            if prediction["game_number"] in saved_results:
+                finals.setdefault(matchup, saved_results[prediction["game_number"]])
+
+        if not finals:
+            continue
+        counts = {"win": 0, "loss": 0, "push": 0}
+        for (away, home), scores in finals.items():
+            winner = picks.get((away, home))
+            if winner in (away, home):
+                result = SeasonTracker.grade_bet_result(
+                    {"type": "ml", "pick": winner, "away_team": away, "home_team": home},
+                    scores,
+                )
+                counts[result] += 1
+        decided = counts["win"] + counts["loss"]
+        rows.append({
+            "week": week, "finals": len(finals), "picks": decided + counts["push"],
+            "accuracy": 100 * counts["win"] / decided if decided else None,
+            **counts,
+        })
+    return rows
+
+
 def _allocate_bet_amounts(bets: list, selected_ids: set, bankroll: float, bet_pct: int) -> list:
     pool = bankroll * bet_pct / 100
     total_value = sum(max(0, float(b.get("value", 0) or 0)) for b in bets if b["id"] in selected_ids)
@@ -2335,6 +2430,7 @@ def index():
         bankroll_locked=tracker.has_any_locked(),
         projection=projection,
         pnl_dashboard=pnl_dashboard,
+        ml_accuracy=_build_moneyline_accuracy(tracker) if tab == "pnl" else [],
         is_write_unlocked=_is_write_unlocked(),
         current_user=_current_tracker_user(),
         error=error, success=success,
