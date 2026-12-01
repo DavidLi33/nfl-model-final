@@ -41,6 +41,8 @@ from data_loader import compute_weekid, load_team_glossary, build_abbr_to_name
 
 warnings.filterwarnings('ignore', category=FutureWarning)
 
+SCHEDULE_URL = 'https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv'
+
 # nflverse uses different abbreviations than our model in some cases
 NFLVERSE_ABBR_MAP = {
     'LA': 'LAR',
@@ -81,6 +83,12 @@ def _load_pbp(season: int) -> pd.DataFrame:
     )
 
 
+def _load_schedule(season: int) -> pd.DataFrame:
+    """Load game metadata for one season from nflverse."""
+    schedule = pd.read_csv(SCHEDULE_URL, low_memory=False)
+    return schedule.loc[schedule['season'] == season]
+
+
 def _aggregate_game_stats(pbp: pd.DataFrame, season: int) -> pd.DataFrame:
     """Aggregate play-by-play data into per-team game-level stats.
 
@@ -98,7 +106,7 @@ def _aggregate_game_stats(pbp: pd.DataFrame, season: int) -> pd.DataFrame:
     plays = plays[~plays['play_type'].isin(['no_play', 'qb_kneel', 'qb_spike'])]
 
     # Get schedule for game-level metadata
-    sched = nfl.import_schedules([season])
+    sched = _load_schedule(season)
 
     glossary = load_team_glossary()
     abbr_to_name = build_abbr_to_name(glossary)
@@ -254,7 +262,7 @@ def scrape_schedule(season: int, week: int) -> pd.DataFrame:
     Returns:
         DataFrame with columns matching schedule_weekN_YEAR.csv format.
     """
-    sched = nfl.import_schedules([season])
+    sched = _load_schedule(season)
     week_games = sched[sched['week'] == week].copy()
     week_games = week_games[week_games['game_type'] == 'REG']
 
